@@ -7,7 +7,7 @@ A non-blocking, OpenAI-compatible reactive LLM control plane built in **Java 21 
 
 ## Problem Statement
 
-Routing every prompt to frontier cloud APIs incurs unnecessary cost and network latency on routine queries, while serving a local Small Language Model (SLM) on constrained consumer hardware (8 GB system RAM, NVIDIA GTX 1650 with 4 GB VRAM) suffers severe **Head-of-Line (HoL) blocking** under concurrency. Under uncontested load (`Concurrency = 1`), local `qwen2.5:1.5b` achieves **72.8 ms** median Time-to-First-Token (TTFT). At `Concurrency = 4`, decode speed (`p50 TPOT`) barely changes (`10.3 ms` → `13.0 ms`), yet `p50 TTFT` explodes **59×** to **4,320.8 ms** (`p95 = 6,719.8 ms`) purely from GPU KV-cache queue wait.
+Routing every prompt to frontier cloud APIs incurs unnecessary cost and network latency on routine queries, while serving a local Small Language Model (SLM) on constrained consumer hardware (8 GB system RAM, NVIDIA GTX 1650 with 4 GB VRAM) suffers severe **Head-of-Line (HoL) blocking** under concurrency. Under uncontested load (`Concurrency = 1`), local `qwen2.5:1.5b` achieves **76.5 ms** median Time-to-First-Token (TTFT). At `Concurrency = 4`, decode speed (`p50 TPOT`) barely changes (`10.2 ms` → `12.9 ms`), yet `p50 TTFT` jumps **47×** to **3,597.7 ms** (`p95 = 6,956.2 ms`) purely from GPU KV-cache queue wait.
 
 This gateway addresses both failure modes with a **3-tier routing pipeline**:
 
@@ -68,7 +68,7 @@ This gateway addresses both failure modes with a **3-tier routing pipeline**:
   - Gateway target: `gateway.nodes.local-url=http://localhost:11434/v1` (metric label `local-m2-1.5b`).
 - **Cloud Strong Tier (`GatewayProperties` + `WebClientConfig`):** OpenAI-compatible `WebClient` provider registry (`gateway.cloud.providers.<name>.*`) toggled via `gateway.cloud.provider`:
   - **Local default (`llm-gateway/src/main/resources/application.properties`):** `gemini` active (`https://generativelanguage.googleapis.com/v1beta/openai`, model `gemini-3.5-flash-lite`, metric label `cloud-gemini-flash-lite`, `reasoning-effort=low`, authenticated via `GEMINI_API_KEY`). A secondary `groq` entry (`openai/gpt-oss-20b`) is configured as disabled (`enabled=false`). Any OpenAI-compatible endpoint (such as OpenRouter) can be wired via externalized `gateway.cloud.providers.<name>.*` properties or environment variables.
-  - **Kubernetes template (`k8s/configmap.yaml`):** Targets `GATEWAY_CLOUD_PROVIDERS_GEMINI_MODEL: "gemini-3.8-flash"` (deployment template only; not locally benchmarked).
+  - **Kubernetes template (`k8s/configmap.yaml`):** Targets `GATEWAY_CLOUD_PROVIDERS_GEMINI_MODEL: "gemini-3.5-flash-lite"` with `GATEWAY_REDIS_HOST: "redis-stack-svc"` and `GATEWAY_REDIS_PORT: "6379"` (deployment template only; not locally benchmarked).
 - **Observability:** Micrometer + Spring Boot Actuator (`/actuator/health`, `/actuator/prometheus`, `/actuator/metrics`) scraped every 5 s by **Prometheus (`v2.54.1`)** and visualized in **Grafana (`11.2.0`)**. Exported custom metrics include:
   - `llm_gateway_ttft_seconds_bucket` / `llm_gateway_tpot_seconds_bucket` / `llm_gateway_e2e_latency_seconds_bucket` (by `node`)
   - `llm_gateway_embedding_latency_seconds_bucket`
@@ -84,32 +84,40 @@ This gateway addresses both failure modes with a **3-tier routing pipeline**:
 
 > **Scope Note:** All benchmarks below were executed directly against the local Docker Compose + native Ollama stack on the 8 GB RAM / GTX 1650 laptop (`benchmark/benchmark_week1.py` through `benchmark/benchmark_week4.py`). Kubernetes manifests under `k8s/` are production templates and were not live-benchmarked on this host.
 
-### 1. 3-Stage Latency Evolution (`Concurrency = 4`)
+### 1. 3-Stage Latency Evolution & Week 1–3 Summary
 
-| Stage | Configuration / Slice | p50 TTFT | p95 TTFT | p50 TPOT | Key Observation |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| **Week 1 Baseline** | `qwen2.5:1.5b` (`C = 1`, uncontested) | `72.8 ms` | `86.3 ms` | `10.3 ms` (~97 tok/s) | Fast uncontested local GPU inference |
-| **Week 1 Baseline** | `qwen2.5:1.5b` (`C = 4`, saturated) | `4,320.8 ms` | `6,719.8 ms` | `13.0 ms` | Proves HoL queue wait, not decode slowdown |
-| **Week 2 (+ Cache)** | Tier-1 Semantic Cache (`C = 4`, `θ = 0.85`) | `38.8 ms` | `8,096.8 ms` | — | Crushed median latency, but cache misses still hit local queue tail |
-| **Week 3 (Full Gateway)** | Cache + Router + Overflow (`C = 4`, `N = 20`) | `109.5 ms` | `6,581.2 ms` | — | Overall combined stream latency across all tiers |
-| **Week 3 Per-Tier (Prometheus)** | `redis-semantic-cache` / `local-m2-1.5b` / `cloud-gemini-flash-lite` | `~40 ms` (cache) | `~40 ms` / `~700 ms` / `~8.05 s` | — | **~90% local GPU p95 reduction** (`6,719.8 ms` → `~700 ms`) |
+Recorded across [`benchmark/benchmark_week1_summary.csv`](benchmark/benchmark_week1_summary.csv) ([per-request log](benchmark/benchmark_week1_results.csv)), [`benchmark/benchmark_week2_summary.csv`](benchmark/benchmark_week2_summary.csv), and [`benchmark/benchmark_week3_summary.csv`](benchmark/benchmark_week3_summary.csv):
 
-**Key Finding:** Eliminating local GPU Head-of-Line blocking dropped local `p95 TTFT` by **~90%** (`6,719.8 ms` → `~700 ms`), exposing cloud reasoning/thinking latency (`cloud-gemini-flash-lite` `p95 ≈ 8.05 s`) as the new end-to-end tail bottleneck.
+| Stage | Configuration / Slice | p50 TTFT | p95 TTFT | p50 TPOT | p50 / p95 E2E | Key Observation |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **Week 1 Baseline** | Local `qwen2.5:1.5b` (`weak`, `C = 1`, `N = 20`) | `76.5 ms` | `84.5 ms` | `10.2 ms` (~98 tok/s) | `3,491.2 ms` / `6,200.4 ms` | Fast uncontested local GPU inference |
+| **Week 1 Baseline** | Local `qwen2.5:1.5b` (`weak`, `C = 4`, `N = 20`) | `3,597.7 ms` | `6,956.2 ms` | `12.9 ms` | `7,978.4 ms` / `11,315.2 ms` | Proves HoL queue wait (**47×** TTFT jump), not decode slowdown |
+| **Week 1 Cloud Baseline** | Cloud `gemini-3.5-flash-lite` (`strong`, `C = 2`, `N = 20`) | `1,842.4 ms` | `2,897.6 ms` | `64.3 ms` | `2,590.9 ms` / `4,791.8 ms` | Frontier cloud baseline; higher TTFT/cost than uncontested local SLM |
+| **Week 2 (+ Cache)** | Tier-1 Semantic Cache (`weak`, `C = 4`, `θ = 0.85`, `N = 20`, **55.0% hit**) | `38.8 ms` | `8,096.8 ms` | — | — | Cache hits hit `19.5 ms` p50, while misses (`5,848.0 ms` p50 / `8,230.7 ms` p95) still queue on local GPU |
+| **Week 3 (Full Gateway)** | Cache + Router + Overflow (`auto`, `C = 4`, `θ = 0.90`, `N = 20/20`) | `109.5 ms` | `6,581.2 ms` | — | `156.0 ms` / `11,022.6 ms` | Combined stream latency across cache, local GPU, and Gemini overflow |
+| **Week 3 Per-Tier (Prometheus)** | `redis-semantic-cache` / `local-m2-1.5b` / `cloud-gemini-flash-lite` | `~40 ms` (cache) | `~40 ms` / `~700 ms` / `~8.05 s` | — | — | **~90% local GPU p95 reduction** (`6,956.2 ms` → `~700 ms`) |
+
+**Key Finding:** Eliminating local GPU Head-of-Line blocking dropped local `p95 TTFT` by **~90%** (`6,956.2 ms` → `~700 ms`), exposing cloud reasoning/thinking latency (`cloud-gemini-flash-lite` `p95 ≈ 8.05 s`) as the new end-to-end tail bottleneck.
 
 ![3-Stage Gateway Evolution under Concurrency = 4](benchmark/docs/images/stage_evolution_ttft.png)
 
+*Chart note: `stage_evolution_ttft.png` plots the initial pre-CSV Week-1 `C = 4` run (`4,320.8 ms` p50 / `6,719.8 ms` p95); the re-benchmarked Gemini-era Week-1 baseline in [`benchmark/benchmark_week1_summary.csv`](benchmark/benchmark_week1_summary.csv) is `3,597.7 ms` p50 / `6,956.2 ms` p95.*
+
 ---
 
-### 2. Tier-1 Semantic Cache Threshold (`θ`) Sensitivity & Poisoning Ablation
+### 2. Week 2 Semantic Cache Breakdown & Threshold (`θ`) Ablation
 
-Measured via `benchmark/benchmark_week2.py` across 5 semantic paraphrases and 2 adversarial near-miss pairs (e.g., *"delete all files in `/tmp`"* vs. *"list all files in `/tmp`"*, and *"TCP protocol"* vs. *"UDP protocol"*):
+Measured via `benchmark/benchmark_week2.py`:
+
+- **EXP 1 Mixed Workload (`C = 4`, `θ = 0.85`, `N = 20`, [`benchmark/benchmark_week2_summary.csv`](benchmark/benchmark_week2_summary.csv)):** `55.0%` cache hit rate, overall `p50 TTFT = 38.8 ms` (`p95 = 8,096.8 ms`), Cache Hit `p50 TTFT = 19.5 ms` (bypassed GPU queue), Cache Miss `p50 TTFT = 5,848.0 ms` (`p95 = 8,230.7 ms`).
+- **EXP 2 Poisoning & Sensitivity Sweep ([`benchmark/benchmark_week2_threshold_sweep.csv`](benchmark/benchmark_week2_threshold_sweep.csv)):** Tested across 5 semantic paraphrases and 2 adversarial near-miss pairs (e.g., *"delete all files in `/tmp`"* vs. *"list all files in `/tmp`"*, and *"TCP protocol"* vs. *"UDP protocol"*):
 
 | Cosine Threshold (`θ`) | True Paraphrase Hit Rate | False-Positive Poisoning Rate | Assessment |
 | :---: | :---: | :---: | :--- |
-| `0.75` | `100%` | `100%` | Unsafe — near-miss adversarial prompts collide |
-| `0.85` | `100%` | `0%` | **Safe Operating Zone** |
-| `0.90` | `100%` | `0%` | **Safe Operating Zone** (used in Week 3 benchmark) |
-| `0.96` | `60%` | `0%` | Over-strict — rejects valid paraphrases |
+| `0.75` | `100.0%` (`5/5`) | `100.0%` (`2/2`) | Unsafe — near-miss adversarial prompts collide |
+| `0.85` | `100.0%` (`5/5`) | `0.0%` (`0/2`) | **Safe Operating Zone** |
+| `0.90` | `100.0%` (`5/5`) | `0.0%` (`0/2`) | **Safe Operating Zone** (used in Week 3 benchmark) |
+| `0.96` | `60.0%` (`3/5`) | `0.0%` (`0/2`) | Over-strict — rejects valid paraphrases |
 
 *(Production default in `application.properties` is configured conservatively at `gateway.cache.similarity-threshold=0.92`, and can be tuned per request via `X-Cache-Threshold`.)*
 
@@ -119,7 +127,7 @@ Measured via `benchmark/benchmark_week2.py` across 5 semantic paraphrases and 2 
 
 ### 3. Week 3 Routing Split & Zero-Cost Offload (`N = 20`, `C = 4`)
 
-Measured with `benchmark/benchmark_week3.py` (`X-Route-Tier: auto`, `X-Cache-Threshold: 0.90`, mixed 50% simple / 50% hard workload repeated twice across 2 waves):
+Measured with `benchmark/benchmark_week3.py` (`X-Route-Tier: auto`, `X-Cache-Threshold: 0.90`, mixed 50% simple / 50% hard workload repeated twice across 2 waves; recorded in [`benchmark/benchmark_week3_summary.csv`](benchmark/benchmark_week3_summary.csv): `N = 20/20`, `TTFT p50 = 109.5 ms` / `p95 = 6,581.2 ms`, `E2E p50 = 156.0 ms` / `p95 = 11,022.6 ms`):
 
 | Routing Path (`llm_gateway_routing_decisions_total` / Cache) | Requests (`N = 20`) | Traffic Share | API Cost | Role |
 | :--- | :---: | :---: | :---: | :--- |
@@ -158,9 +166,14 @@ Despite zero classifier training, the centroid-based router exhibits a **wide, s
 ```text
 .
 ├── benchmark/
-│   ├── benchmark_week1.py              # Week 1 baseline concurrency benchmark (C=1, C=4)
+│   ├── benchmark_week1.py              # Week 1 baseline concurrency benchmark (C=1, C=4, cloud C=2)
+│   ├── benchmark_week1_results.csv     # Week 1 per-request latency measurements (62 rows incl. warmup)
+│   ├── benchmark_week1_summary.csv     # Week 1 aggregate TTFT/TPOT/E2E percentiles
 │   ├── benchmark_week2.py              # Week 2 semantic cache & poisoning threshold ablation
+│   ├── benchmark_week2_summary.csv     # Week 2 EXP 1 cache hit/miss TTFT summary
+│   ├── benchmark_week2_threshold_sweep.csv # Week 2 EXP 2 similarity threshold ablation dataset
 │   ├── benchmark_week3.py              # Week 3 full 3-tier gateway evaluation (C=4, N=20)
+│   ├── benchmark_week3_summary.csv     # Week 3 EXP 1 overall TTFT/E2E percentiles
 │   ├── benchmark_week4.py              # Week 4 complexity threshold (C) sweep script
 │   ├── generate_chart.py               # Matplotlib script generating all 4 README PNG charts
 │   ├── week4_threshold_sweep.csv       # Recorded Week 4 sweep dataset
@@ -171,29 +184,28 @@ Despite zero classifier training, the centroid-based router exhibits a **wide, s
 │           ├── routing_cost_offload.png
 │           └── stage_evolution_ttft.png
 ├── k8s/                                # Production Kubernetes & KEDA templates (unbenchmarked)
-│   ├── configmap.yaml                  # Gateway, Ollama, and Redis environment ConfigMap
+│   ├── configmap.yaml                  # Gateway, Ollama, Redis, and router ConfigMap
 │   ├── deployment.yaml                 # Gateway Deployment with Actuator probes & scrape annotations
 │   ├── keda-scaledobject.yaml          # KEDA ScaledObject on inflight concurrency & overflow rate
 │   ├── secret.yaml.example             # API key Secret template (copy to k8s/secret.yaml)
 │   └── service.yaml                    # ClusterIP Service on port 8080
-├── llm-gateway/                        # Java 21 + Spring Boot 4.1.2 Maven application
-│   ├── Dockerfile                      # Multi-stage Maven + Eclipse Temurin 21 JRE image (-Xmx512m)
-│   ├── docker-compose.yml              # Redis Stack 7.4.0, Prometheus, Grafana, and llm-gateway
-│   ├── pom.xml                         # Spring WebFlux, Actuator, Micrometer, DJL ONNX, Jedis
-│   ├── prometheus.yml                  # 5s Prometheus scrape config for /actuator/prometheus
-│   └── src/
-│       ├── main/
-│       │   ├── java/com/ai/llm_gateway/
-│       │   │   ├── LlmGatewayApplication.java
-│       │   │   ├── config/             # GatewayProperties, WebClientConfig
-│       │   │   ├── controller/         # GatewayController (/v1/chat/completions)
-│       │   │   ├── dto/                # ChatCompletionRequest
-│       │   │   └── service/            # EmbeddingService, SemanticCacheService,
-│       │   │                           # ComplexityRouterService, LlmRoutingService
-│       │   └── resources/
-│       │       └── application.properties
-│       └── test/                       # Unit & WebFlux slice tests
-└── records/                            # Local scratch / experiment records placeholder
+└── llm-gateway/                        # Java 21 + Spring Boot 4.1.2 Maven application
+    ├── Dockerfile                      # Multi-stage Maven + Eclipse Temurin 21 JRE image (-Xmx512m)
+    ├── docker-compose.yml              # Redis Stack 7.4.0, Prometheus, Grafana, and llm-gateway
+    ├── pom.xml                         # Spring WebFlux, Actuator, Micrometer, DJL ONNX, Jedis
+    ├── prometheus.yml                  # 5s Prometheus scrape config for /actuator/prometheus
+    └── src/
+        ├── main/
+        │   ├── java/com/ai/llm_gateway/
+        │   │   ├── LlmGatewayApplication.java
+        │   │   ├── config/             # GatewayProperties, WebClientConfig
+        │   │   ├── controller/         # GatewayController (/v1/chat/completions)
+        │   │   ├── dto/                # ChatCompletionRequest
+        │   │   └── service/            # EmbeddingService, SemanticCacheService,
+        │   │                           # ComplexityRouterService, LlmRoutingService
+        │   └── resources/
+        │       └── application.properties
+        └── test/                       # Unit & WebFlux slice tests
 ```
 
 ---
@@ -261,7 +273,7 @@ Standard Kubernetes Horizontal Pod Autoscalers (HPA) trigger on pod CPU/memory u
 1. **Active Local Concurrency:** `max(llm_gateway_local_inflight)` with threshold `"2"` — detects when local inference slots reach capacity.
 2. **Sustained Overflow Rate:** `sum(rate(llm_gateway_routing_decisions_total{reason="queue_overflow"}[1m]))` with threshold `"0.5"` — scales out when overflow decisions exceed 0.5 req/s over a 1-minute window.
 
-*Deployment note:* Before applying `k8s/`, copy [`k8s/secret.yaml.example`](k8s/secret.yaml.example) to `k8s/secret.yaml` with a real `GEMINI_API_KEY`, and align Redis environment variable names in `k8s/configmap.yaml` (`GATEWAY_REDIS_HOST` / `GATEWAY_REDIS_PORT`, matching `@Value("${gateway.redis.host}")` in `SemanticCacheService`, rather than `SPRING_DATA_REDIS_*`).
+*Deployment note:* Before applying `k8s/`, copy [`k8s/secret.yaml.example`](k8s/secret.yaml.example) to `k8s/secret.yaml` with a real `GEMINI_API_KEY` and ensure the backing `ollama-svc` (`11434`) and `redis-stack-svc` (`6379`) services are deployed in the target namespace (`k8s/configmap.yaml` sets `GATEWAY_REDIS_HOST`, `GATEWAY_REDIS_PORT`, and `gemini-3.5-flash-lite` matching `application.properties`).
 
 ---
 
