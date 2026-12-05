@@ -1,10 +1,14 @@
 package com.ai.llm_gateway.service;
 
+import com.ai.llm_gateway.config.GatewayProperties;
 import com.ai.llm_gateway.dto.ChatCompletionRequest;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Service;
@@ -22,8 +26,10 @@ import java.util.concurrent.atomic.AtomicLong;
 
 @Service
 public class LlmRoutingService {
+    private static final Logger log = LoggerFactory.getLogger(LlmRoutingService.class);
+
     private final WebClient localMetalClient;
-    private final WebClient cloudGroqClient;
+    private final WebClient cloudClient;
     private final SemanticCacheService semanticCacheService;
     private final MeterRegistry meterRegistry;
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -31,21 +37,39 @@ public class LlmRoutingService {
     private final AtomicInteger inflightLocalRequests;
     private final int maxLocalParallel;
     private final double complexityThreshold;
+    private final String localModel;
+    private final String localNodeLabel;
+    private final String cloudProviderName;
+    private final String cloudModel;
+    private final String cloudNodeLabel;
+    private final String cloudReasoningEffort;
+    private final boolean cloudApiKeyConfigured;
 
     public LlmRoutingService(
             @Qualifier("localMetalClient") WebClient localMetalClient,
-            @Qualifier("cloudGroqClient") WebClient cloudGroqClient,
+            @Qualifier("cloudClient") WebClient cloudClient,
             SemanticCacheService semanticCacheService,
             MeterRegistry meterRegistry,
-            ComplexityRouterService complexityRouterService) {
+            ComplexityRouterService complexityRouterService,
+            GatewayProperties properties) {
         this.localMetalClient = localMetalClient;
-        this.cloudGroqClient = cloudGroqClient;
+        this.cloudClient = cloudClient;
         this.semanticCacheService = semanticCacheService;
         this.meterRegistry = meterRegistry;
         this.complexityRouterService = complexityRouterService;
         this.inflightLocalRequests = new AtomicInteger(0);
-        this.maxLocalParallel = 2;
-        this.complexityThreshold = 0.50;
+        this.maxLocalParallel = properties.getRouter().getMaxLocalParallel();
+        this.complexityThreshold = properties.getRouter().getComplexityThreshold();
+        this.localModel = properties.getNodes().getLocalModel();
+        this.localNodeLabel = properties.getNodes().getLocalNodeLabel();
+
+        GatewayProperties.CloudProviderConfig activeCloud = properties.getCloud().activeCloudProvider();
+        this.cloudProviderName = properties.getCloud().getProvider();
+        this.cloudModel = activeCloud.getModel();
+        this.cloudNodeLabel = activeCloud.resolveNodeLabel(this.cloudProviderName);
+        this.cloudReasoningEffort = activeCloud.getReasoningEffort();
+        this.cloudApiKeyConfigured = !GatewayProperties.isPlaceholderOrBlank(activeCloud.getApiKey());
+
         meterRegistry.gauge("llm.gateway.local.inflight", inflightLocalRequests);
     }
 
@@ -147,21 +171,39 @@ public class LlmRoutingService {
             float[] promptEmbedding,
             boolean allowCacheWrite) {
 
+        if (isStrongTier && !cloudApiKeyConfigured) {
+            return Flux.error(new IllegalStateException(
+                    "Cloud API key for provider '" + cloudProviderName
+                            + "' is missing or still set to placeholder. Set GEMINI_API_KEY or gateway.cloud.providers."
+                            + cloudProviderName + ".api-key."));
+        }
+
         AtomicLong firstTokenTimeNs = new AtomicLong(0);
         AtomicBoolean firstTokenSeen = new AtomicBoolean(false);
         AtomicInteger tokenChunks = new AtomicInteger(0);
         StringBuilder fullResponseBuffer = new StringBuilder();
 
-        WebClient client = isStrongTier ? cloudGroqClient : localMetalClient;
-        String targetModel = isStrongTier ? "openai/gpt-oss-20b" : "qwen2.5:1.5b";
-        String nodeLabel = isStrongTier ? "cloud-groq-70b" : "local-m2-1.5b";
+        WebClient client = isStrongTier ? cloudClient : localMetalClient;
+        String targetModel = isStrongTier ? cloudModel : localModel;
+        String nodeLabel = isStrongTier ? cloudNodeLabel : localNodeLabel;
+        String targetReasoningEffort = isStrongTier ? cloudReasoningEffort : null;
 
         return client.post()
                 .uri("/chat/completions")
                 .contentType(MediaType.APPLICATION_JSON)
                 .accept(MediaType.TEXT_EVENT_STREAM)
-                .bodyValue(request.withModel(targetModel))
+                .bodyValue(request.withTarget(targetModel, targetReasoningEffort))
                 .retrieve()
+                .onStatus(HttpStatusCode::isError, response ->
+                        response.bodyToMono(String.class)
+                                .defaultIfEmpty("")
+                                .flatMap(body -> {
+                                    String detail = "Downstream LLM (" + nodeLabel + ") returned HTTP "
+                                            + response.statusCode().value()
+                                            + (body.isBlank() ? "" : ": " + body);
+                                    log.error(detail);
+                                    return Mono.error(new IllegalStateException(detail));
+                                }))
                 .bodyToFlux(String.class)
                 .filter(chunk -> !chunk.isBlank())
                 .doOnNext(chunk -> {

@@ -1,3 +1,4 @@
 # Ignore the virtual environment folder
 benchmark/.venv/
 llm-gateway/.env
+benchmark/__pycache__/

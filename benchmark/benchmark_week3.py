@@ -51,13 +51,16 @@ async def send_req(session, prompt, tier="auto", allow_write=True, sem=None):
         return (first_token - start) * 1000 if first_token else 0, (end - start) * 1000
 
 async def main():
-    timeout = aiohttp.ClientTimeout(total=120, sock_read=30)
+    timeout = aiohttp.ClientTimeout(total=300, sock_read=120)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         # Exp 1: Concurrency=4 Mixed Workload (Tests Cache + Complexity Router + Queue Overflow)
         print("=== EXP 1: Concurrency=4 Full Intelligent Gateway (Cache + Router + Overflow) ===")
         workload = (SIMPLE_PROMPTS + HARD_PROMPTS) * 2  # 20 requests
         sem = asyncio.Semaphore(4)
-        results = await asyncio.gather(*[send_req(session, p, "auto", True, sem) for p in workload])
+        wave1 = await asyncio.gather(*[send_req(session, p, "auto", True, sem) for p in workload[:10]])
+        await asyncio.sleep(5)  # Brief cooldown for Groq's free-tier RPM/TPM window
+        wave2 = await asyncio.gather(*[send_req(session, p, "auto", True, sem) for p in workload[10:]])
+        results = wave1 + wave2
 
         ttfts = [r[0] for r in results if r[0] > 0]
         e2es  = [r[1] for r in results if r[1] > 0]
