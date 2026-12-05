@@ -1,0 +1,2 @@
+tier,total_requests,concurrency,threshold,hit_rate_pct,overall_ttft_p50_ms,overall_ttft_p95_ms,cache_hit_ttft_p50_ms,cache_miss_ttft_p50_ms,cache_miss_ttft_p95_ms
+weak,20,4,0.85,55.0,38.8,8096.8,19.5,5848.0,8230.7

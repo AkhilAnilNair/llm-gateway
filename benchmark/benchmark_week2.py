@@ -1,6 +1,7 @@
 import asyncio
-import json
+import csv
 import time
+from pathlib import Path
 import aiohttp
 import numpy as np
 
@@ -71,6 +72,7 @@ async def send_request(session, prompt, tier="weak", threshold=0.90, semaphore=N
 async def run_experiment_1():
     print("\n--- Step 1: Seeding Redis Vector Index with 5 Canonical Prompts ---")
     sem = asyncio.Semaphore(2)
+    prompts = [MIXED_WORKLOAD[i % len(MIXED_WORKLOAD)] for i in range(20)]
     async with aiohttp.ClientSession() as session:
         for p in SEED_PROMPTS:
             await send_request(session, p, tier="weak", threshold=0.90, semaphore=sem)
@@ -78,26 +80,61 @@ async def run_experiment_1():
         print("--- Step 2: Running Mixed Workload (20 Reqs, Concurrency=4, Threshold=0.85) ---")
         sem_c4 = asyncio.Semaphore(4)
         tasks = [
-            send_request(session, MIXED_WORKLOAD[i % len(MIXED_WORKLOAD)], "weak", 0.85, sem_c4)
-            for i in range(20)
+            send_request(session, prompt, "weak", 0.85, sem_c4)
+            for prompt in prompts
         ]
         results = await asyncio.gather(*tasks)
 
     all_ttfts = [r[0] for r in results]
     hit_ttfts = [r[0] for r in results if r[2]]
     miss_ttfts = [r[0] for r in results if not r[2]]
-    hit_rate = (len(hit_ttfts) / len(results)) * 100
+    hit_rate = round((len(hit_ttfts) / len(results)) * 100, 1) if results else 0.0
+
+    overall_p50 = round(float(np.percentile(all_ttfts, 50)), 1) if all_ttfts else ""
+    overall_p95 = round(float(np.percentile(all_ttfts, 95)), 1) if all_ttfts else ""
+    hit_p50 = round(float(np.percentile(hit_ttfts, 50)), 1) if hit_ttfts else ""
+    miss_p50 = round(float(np.percentile(miss_ttfts, 50)), 1) if miss_ttfts else ""
+    miss_p95 = round(float(np.percentile(miss_ttfts, 95)), 1) if miss_ttfts else ""
 
     print(f"\n=== EXP 1: Concurrency=4 with Semantic Cache (Hit Rate: {hit_rate:.1f}%) ===")
-    print(f"Overall TTFT (ms) -> p50: {np.percentile(all_ttfts, 50):.1f} | p95: {np.percentile(all_ttfts, 95):.1f}")
+    print(f"Overall TTFT (ms) -> p50: {overall_p50} | p95: {overall_p95}")
     if hit_ttfts:
-        print(f"Cache HIT TTFT    -> p50: {np.percentile(hit_ttfts, 50):.1f} ms (Bypassed GPU Queue!)")
+        print(f"Cache HIT TTFT    -> p50: {hit_p50} ms (Bypassed GPU Queue!)")
     if miss_ttfts:
-        print(f"Cache MISS TTFT   -> p50: {np.percentile(miss_ttfts, 50):.1f} | p95: {np.percentile(miss_ttfts, 95):.1f}")
+        print(f"Cache MISS TTFT   -> p50: {miss_p50} | p95: {miss_p95}")
+
+    request_rows = [
+        {
+            "request_index": i,
+            "tier": "weak",
+            "concurrency": 4,
+            "threshold": 0.85,
+            "prompt": prompts[i],
+            "is_cache_hit": is_hit,
+            "ttft_ms": round(ttft_ms, 2),
+            "e2e_ms": round(total_ms, 2),
+        }
+        for i, (ttft_ms, total_ms, is_hit) in enumerate(results)
+    ]
+
+    summary_row = {
+        "tier": "weak",
+        "total_requests": len(results),
+        "concurrency": 4,
+        "threshold": 0.85,
+        "hit_rate_pct": hit_rate,
+        "overall_ttft_p50_ms": overall_p50,
+        "overall_ttft_p95_ms": overall_p95,
+        "cache_hit_ttft_p50_ms": hit_p50,
+        "cache_miss_ttft_p50_ms": miss_p50,
+        "cache_miss_ttft_p95_ms": miss_p95,
+    }
+    return request_rows, summary_row
 
 async def run_experiment_2():
     print("\n=== EXP 2: Similarity Threshold (θ) Sensitivity & False-Positive Analysis ===")
     sem = asyncio.Semaphore(1)
+    sweep_rows = []
     async with aiohttp.ClientSession() as session:
         # Seed adversarial base prompts
         for seed_p, _ in ADVERSARIAL_PROBES:
@@ -119,11 +156,79 @@ async def run_experiment_2():
                 _, _, hit = await send_request(session, adv, "weak", theta, sem, allow_write=False)
                 if hit: fp_hits += 1
 
-            print(f"{theta:<15.2f} | {(tp_hits/len(paraphrases))*100:<23.1f}% | {(fp_hits/len(adversarials))*100:<24.1f}%")
+            tp_pct = round((tp_hits / len(paraphrases)) * 100, 1)
+            fp_pct = round((fp_hits / len(adversarials)) * 100, 1)
+            print(f"{theta:<15.2f} | {tp_pct:<23.1f}% | {fp_pct:<24.1f}%")
+            sweep_rows.append({
+                "threshold": theta,
+                "true_paraphrase_hit_pct": tp_pct,
+                "false_positive_poison_pct": fp_pct,
+                "paraphrase_hits": f"{tp_hits}/{len(paraphrases)}",
+                "false_positive_hits": f"{fp_hits}/{len(adversarials)}",
+            })
+    return sweep_rows
 
-async def main():
-    await run_experiment_1()
-    await run_experiment_2()
+def write_csv(filepath, rows, fieldnames):
+    """Write a list of row dicts to a CSV file."""
+    with open(filepath, mode="w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+async def main(output_dir=None):
+    request_rows, summary_row = await run_experiment_1()
+    sweep_rows = await run_experiment_2()
+
+    out_dir = Path(output_dir) if output_dir else Path(__file__).resolve().parent
+    results_csv = out_dir / "benchmark_week2_results.csv"
+    summary_csv = out_dir / "benchmark_week2_summary.csv"
+    sweep_csv = out_dir / "benchmark_week2_threshold_sweep.csv"
+
+    write_csv(
+        results_csv,
+        request_rows,
+        [
+            "request_index",
+            "tier",
+            "concurrency",
+            "threshold",
+            "prompt",
+            "is_cache_hit",
+            "ttft_ms",
+            "e2e_ms",
+        ],
+    )
+    write_csv(
+        summary_csv,
+        [summary_row],
+        [
+            "tier",
+            "total_requests",
+            "concurrency",
+            "threshold",
+            "hit_rate_pct",
+            "overall_ttft_p50_ms",
+            "overall_ttft_p95_ms",
+            "cache_hit_ttft_p50_ms",
+            "cache_miss_ttft_p50_ms",
+            "cache_miss_ttft_p95_ms",
+        ],
+    )
+    write_csv(
+        sweep_csv,
+        sweep_rows,
+        [
+            "threshold",
+            "true_paraphrase_hit_pct",
+            "false_positive_poison_pct",
+            "paraphrase_hits",
+            "false_positive_hits",
+        ],
+    )
+
+    print(f"\nSaved per-request results to:   {results_csv}")
+    print(f"Saved EXP 1 summary results to: {summary_csv}")
+    print(f"Saved EXP 2 sweep results to:   {sweep_csv}")
 
 if __name__ == "__main__":
     asyncio.run(main())
