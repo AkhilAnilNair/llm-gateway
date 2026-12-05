@@ -6,6 +6,11 @@ services:
       - "6379:6379"
     environment:
       - REDIS_ARGS=--maxmemory 128mb --maxmemory-policy allkeys-lru --save ""
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     deploy:
       resources:
         limits:
@@ -35,3 +40,23 @@ services:
       resources:
         limits:
           memory: 256M
+
+  llm-gateway:
+    build: .
+    container_name: llm-gateway
+    network_mode: host
+    mem_limit: 1536m
+    environment:
+      - GATEWAY_NODES_LOCAL_URL=http://localhost:11434/v1
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GATEWAY_CLOUD_PROVIDERS_GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GATEWAY_REDIS_HOST=localhost
+      - GATEWAY_REDIS_PORT=6379
+    volumes:
+      - djl-cache:/root/.djl.ai
+    depends_on:
+      redis-stack:
+        condition: service_healthy
+
+volumes:
+  djl-cache:

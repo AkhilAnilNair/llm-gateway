@@ -75,10 +75,19 @@ public class LlmRoutingService {
 
     public Flux<ServerSentEvent<String>> routeAndStream(
             ChatCompletionRequest request, String tier, Double customThreshold, boolean allowCacheWrite) {
+        return routeAndStream(request, tier, customThreshold, allowCacheWrite, null);
+    }
+
+    public Flux<ServerSentEvent<String>> routeAndStream(
+            ChatCompletionRequest request,
+            String tier,
+            Double customCacheThreshold,
+            boolean allowCacheWrite,
+            Double customComplexityThreshold) {
         long requestStartNs = System.nanoTime();
         String userPrompt = extractLatestUserPrompt(request);
 
-        return Mono.fromCallable(() -> semanticCacheService.lookup(userPrompt, customThreshold))
+        return Mono.fromCallable(() -> semanticCacheService.lookup(userPrompt, customCacheThreshold))
                 .subscribeOn(Schedulers.boundedElastic())
                 .flatMapMany(cacheResult -> {
                     // 1. TIER-1 SEMANTIC CACHE HIT: Short-circuit the LLM completely!
@@ -97,7 +106,9 @@ public class LlmRoutingService {
                     }
 
                     // 2. CACHE MISS: Run Tier-2 Complexity Router & Tier-3 Queue Overflow
-                    return decideAndRoute(request, tier, requestStartNs, userPrompt, cacheResult.embedding(), allowCacheWrite);
+                    return decideAndRoute(
+                            request, tier, requestStartNs, userPrompt,
+                            cacheResult.embedding(), allowCacheWrite, customComplexityThreshold);
                 });
     }
 
@@ -107,7 +118,8 @@ public class LlmRoutingService {
             long requestStartNs,
             String userPrompt,
             float[] promptEmbedding,
-            boolean allowCacheWrite) {
+            boolean allowCacheWrite,
+            Double customComplexityThreshold) {
 
         boolean useStrongNode;
         String routingReason;
@@ -122,8 +134,10 @@ public class LlmRoutingService {
             // AUTO MODE: Tier-2 Complexity Scoring (< 1 ms)
             double complexity = complexityRouterService.scoreComplexity(promptEmbedding);
             meterRegistry.summary("llm.gateway.complexity.score").record(complexity);
+            double effectiveComplexityThreshold = (customComplexityThreshold != null)
+                    ? customComplexityThreshold : complexityThreshold;
 
-            if (complexity >= complexityThreshold) {
+            if (complexity >= effectiveComplexityThreshold) {
                 useStrongNode = true;
                 routingReason = "complexity_hard";
             } else {
@@ -155,6 +169,8 @@ public class LlmRoutingService {
             return primaryStream
                     .doFinally(signal -> inflightLocalRequests.decrementAndGet())
                     .onErrorResume(err -> {
+                        log.warn("Local LLM ({}) failed, falling back to cloud provider '{}': {}",
+                                localNodeLabel, cloudProviderName, err.getMessage());
                         meterRegistry.counter("llm.gateway.routing.decisions", "reason", "error_fallback").increment();
                         return streamFromDownstreamLlm(
                                 request, true, requestStartNs, userPrompt, promptEmbedding, allowCacheWrite);

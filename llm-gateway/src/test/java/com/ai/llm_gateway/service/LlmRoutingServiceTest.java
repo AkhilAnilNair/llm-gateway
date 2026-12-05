@@ -218,6 +218,107 @@ class LlmRoutingServiceTest {
         assertThat(jsonBody.has("reasoning_effort")).isFalse();
     }
 
+    @Test
+    void customComplexityThresholdHigherThanScoreRoutesToLocal() throws Exception {
+        when(complexityRouterService.scoreComplexity(any())).thenReturn(0.60);
+        AtomicReference<String> capturedLocalBody = new AtomicReference<>();
+
+        ExchangeFunction localExchange = request -> {
+            capturedLocalBody.set(extractBody(request));
+            return Mono.just(ClientResponse.create(HttpStatus.OK)
+                    .header(HttpHeaders.CONTENT_TYPE, MediaType.TEXT_EVENT_STREAM_VALUE)
+                    .body("data: [DONE]\n\n")
+                    .build());
+        };
+        ExchangeFunction cloudExchange = req -> Mono.error(new AssertionError("Unexpected cloud call"));
+
+        LlmRoutingService service = buildService("test-gemini-key", localExchange, cloudExchange);
+        ChatCompletionRequest req = new ChatCompletionRequest(
+                null,
+                List.of(new ChatCompletionRequest.Message("user", "Moderate prompt")),
+                true,
+                null
+        );
+
+        StepVerifier.create(service.routeAndStream(req, "auto", null, false, 0.75))
+                .assertNext(sse -> assertThat(sse.data()).isEqualTo("[DONE]"))
+                .verifyComplete();
+
+        JsonNode jsonBody = objectMapper.readTree(capturedLocalBody.get());
+        assertThat(jsonBody.get("model").asText()).isEqualTo("qwen2.5:1.5b");
+        assertThat(meterRegistry.find("llm.gateway.routing.decisions")
+                .tag("reason", "complexity_simple")
+                .counter()
+                .count()).isEqualTo(1.0);
+    }
+
+    @Test
+    void customComplexityThresholdLowerThanScoreRoutesToGemini() throws Exception {
+        when(complexityRouterService.scoreComplexity(any())).thenReturn(0.35);
+        AtomicReference<String> capturedBody = new AtomicReference<>();
+
+        ExchangeFunction geminiExchange = request -> {
+            capturedBody.set(extractBody(request));
+            return Mono.just(ClientResponse.create(HttpStatus.OK)
+                    .header(HttpHeaders.CONTENT_TYPE, MediaType.TEXT_EVENT_STREAM_VALUE)
+                    .body("data: [DONE]\n\n")
+                    .build());
+        };
+
+        LlmRoutingService service = buildService("test-gemini-key", geminiExchange);
+        ChatCompletionRequest req = new ChatCompletionRequest(
+                null,
+                List.of(new ChatCompletionRequest.Message("user", "Simple-ish prompt")),
+                true,
+                null
+        );
+
+        StepVerifier.create(service.routeAndStream(req, "auto", null, false, 0.30))
+                .assertNext(sse -> assertThat(sse.data()).isEqualTo("[DONE]"))
+                .verifyComplete();
+
+        JsonNode jsonBody = objectMapper.readTree(capturedBody.get());
+        assertThat(jsonBody.get("model").asText()).isEqualTo("gemini-3.5-flash-lite");
+        assertThat(meterRegistry.find("llm.gateway.routing.decisions")
+                .tag("reason", "complexity_hard")
+                .counter()
+                .count()).isEqualTo(1.0);
+    }
+
+    @Test
+    void nullCustomComplexityThresholdUsesConfiguredDefault() throws Exception {
+        when(complexityRouterService.scoreComplexity(any())).thenReturn(0.45);
+        AtomicReference<String> capturedLocalBody = new AtomicReference<>();
+
+        ExchangeFunction localExchange = request -> {
+            capturedLocalBody.set(extractBody(request));
+            return Mono.just(ClientResponse.create(HttpStatus.OK)
+                    .header(HttpHeaders.CONTENT_TYPE, MediaType.TEXT_EVENT_STREAM_VALUE)
+                    .body("data: [DONE]\n\n")
+                    .build());
+        };
+        ExchangeFunction cloudExchange = req -> Mono.error(new AssertionError("Unexpected cloud call"));
+
+        LlmRoutingService service = buildService("test-gemini-key", localExchange, cloudExchange);
+        ChatCompletionRequest req = new ChatCompletionRequest(
+                null,
+                List.of(new ChatCompletionRequest.Message("user", "Default threshold prompt")),
+                true,
+                null
+        );
+
+        StepVerifier.create(service.routeAndStream(req, "auto", null, false, null))
+                .assertNext(sse -> assertThat(sse.data()).isEqualTo("[DONE]"))
+                .verifyComplete();
+
+        JsonNode jsonBody = objectMapper.readTree(capturedLocalBody.get());
+        assertThat(jsonBody.get("model").asText()).isEqualTo("qwen2.5:1.5b");
+        assertThat(meterRegistry.find("llm.gateway.routing.decisions")
+                .tag("reason", "complexity_simple")
+                .counter()
+                .count()).isEqualTo(1.0);
+    }
+
     private LlmRoutingService buildService(String apiKey, ExchangeFunction cloudExchange) {
         ExchangeFunction failLocal = req -> Mono.error(new AssertionError("Unexpected local call"));
         return buildService(apiKey, failLocal, cloudExchange);
