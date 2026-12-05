@@ -1,0 +1,2 @@
+tier,total_requests,successful_requests,concurrency,cache_threshold,ttft_p50_ms,ttft_p95_ms,e2e_p50_ms,e2e_p95_ms
+auto,20,20,4,0.9,109.5,6581.2,156.0,11022.6
