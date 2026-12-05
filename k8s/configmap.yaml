@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-gateway-config
+  namespace: default
+data:
+  GATEWAY_NODES_LOCAL_URL: "http://ollama-svc:11434/v1"
+  GATEWAY_CLOUD_PROVIDERS_GEMINI_MODEL: "gemini-3.8-flash"
+  SPRING_DATA_REDIS_HOST: "redis-stack-svc"
+  SPRING_DATA_REDIS_PORT: "6379"

@@ -2,3 +2,4 @@
 benchmark/.venv/
 llm-gateway/.env
 benchmark/__pycache__/
+k8s/secret.yaml
